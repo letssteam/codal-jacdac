@@ -105,6 +105,8 @@ jd_frame_t* app_pull_frame()
 void app_queue_annouce()
 {
     queueCount();
+    // The announce leaves from here, in the tick of the bus: it does not wait for a fiber.
+    if (Jacdac::instance != NULL) Jacdac::instance->queueAnnounce();
     Event(DEVICE_ID_JACDAC, JACDAC_EVT_QUEUE_ANNOUNCE);
 }
 
@@ -127,6 +129,8 @@ void app_frame_sent(jd_frame_t* frame)
 }
 
 }  // extern "C"
+
+Jacdac* Jacdac::instance = NULL;
 
 int JacdacDevice::indexOf(uint32_t serviceClass) const
 {
@@ -153,6 +157,7 @@ Jacdac::Jacdac(DMASingleWireSerial& serial, uint64_t deviceId, uint16_t id)
       answerSize(0)
 {
     this->id = id;
+    instance = this;
     memset(devices, 0, sizeof(devices));
 }
 
@@ -184,6 +189,12 @@ int Jacdac::sendPacket(uint64_t device, uint8_t flags, uint8_t serviceIndex, uin
     if (size > JD_SERIAL_PAYLOAD_SIZE || (size > 0 && payload == NULL)) return DEVICE_INVALID_PARAMETER;
 
     jd_frame_t frame;
+    return queueFrame(frame, device, flags, serviceIndex, command, payload, size);
+}
+
+int Jacdac::queueFrame(jd_frame_t& frame, uint64_t device, uint8_t flags, uint8_t serviceIndex, uint16_t command,
+                       const void* payload, uint8_t size)
+{
     memset(&frame, 0, JD_SERIAL_FULL_HEADER_SIZE);
     frame.flags             = flags;
     frame.device_identifier = device;
@@ -195,10 +206,24 @@ int Jacdac::sendPacket(uint64_t device, uint8_t flags, uint8_t serviceIndex, uin
     for (unsigned i = size + 4; i < frame.size; i++) frame.data[i] = 0;
     jd_compute_crc(&frame);
 
-    if (copyAndAppend(&txQ, &frame, JACDAC_QUEUE_LENGTH) < 0) return DEVICE_NO_RESOURCES;
+    if (copyAndAppend(&txQ, &frame, JACDAC_QUEUE_LENGTH) < 0) {
+        sendFailures = sendFailures + 1;
+        return DEVICE_NO_RESOURCES;
+    }
 
     jd_packet_ready();
     return DEVICE_OK;
+}
+
+// Called from the tick of the bus (interrupt): no big frame on that stack.
+void Jacdac::queueAnnounce()
+{
+    static jd_frame_t frame;
+
+    if (restarts < 0x0F) restarts++;
+    const uint8_t payload[] = {restarts, JACDAC_ANNOUNCE_CLIENT_FLAGS, 1, 0};  // 1: packets sent
+    announces = announces + 1;
+    queueFrame(frame, selfId, 0, JD_SERVICE_NUMBER_CTRL, JD_CMD_ADVERTISEMENT_DATA, payload, sizeof(payload));
 }
 
 int Jacdac::sendCommand(const JacdacDevice& device, uint8_t serviceIndex, uint16_t command, const void* payload,
@@ -370,10 +395,7 @@ void Jacdac::onDataReady(Event)
 // if no brain were connected.
 void Jacdac::onAnnounce(Event)
 {
-    if (restarts < 0x0F) restarts++;
-    const uint8_t payload[] = {restarts, JACDAC_ANNOUNCE_CLIENT_FLAGS, 1, 0};  // 1: packets sent
-    sendPacket(selfId, 0, JD_SERVICE_NUMBER_CTRL, JD_CMD_ADVERTISEMENT_DATA, payload, sizeof(payload));
-
+    // the announce itself is already queued: see queueAnnounce()
     process();
     forgetSilent();
 }

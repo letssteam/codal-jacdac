@@ -125,11 +125,14 @@ static void release_line()
 
 static void line_falling(int lineV)
 {
-    if (lineV) {  // rising
-        lineStuck = false;
+    if (lineStuck) {
+        // nothing until the line is back high
+        if (lineV) lineStuck = false;
         return;
     }
-    if (lineStuck) return;
+    // The line was high when the interrupt was armed, and stale edges were dropped: this edge is
+    // the start pulse, even when it is read here after its end (it lasts 11 to 15 µs, and the
+    // level is then high again). Its rising edge never comes here: the interrupt is masked below.
 
     if (sws->p.isOutput()) return;  // our own pulse
 

@@ -134,9 +134,23 @@ class Jacdac : public CodalComponent {
     /** Counters of the physical layer: errors, packets received and dropped. */
     const jd_diagnostics_t& diagnostics();
 
+    /** Announces queued since start(): one every 500 ms when the bus runs. */
+    uint32_t announceCount() const { return announces; }
+
+    /** Packets that could not be queued (queue full or no memory). */
+    uint32_t sendFailureCount() const { return sendFailures; }
+
+    /** Queues the announce of the board. Called by the bus every 500 ms, from its interrupt. */
+    void queueAnnounce();
+
+    /** The Jacdac object of the program: the bus is a single line. */
+    static Jacdac* instance;
+
   private:
     void onDataReady(Event);
     void onAnnounce(Event);
+    int queueFrame(jd_frame_t& frame, uint64_t device, uint8_t flags, uint8_t serviceIndex, uint16_t command,
+                   const void* payload, uint8_t size);
     void handlePacket(jd_packet_t* packet);
     void handleAnnounce(jd_packet_t* packet);
     void forgetSilent();
@@ -144,6 +158,8 @@ class Jacdac : public CodalComponent {
     DMASingleWireSerial& serial;
     uint64_t selfId;
     uint8_t restarts;
+    volatile uint32_t announces    = 0;
+    volatile uint32_t sendFailures = 0;
     bool started;
     bool processing;
 
