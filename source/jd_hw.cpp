@@ -23,8 +23,11 @@ using namespace codal;
 // and an end pulse of 14.5 to 14.75 µs. These waits aim at 12.5 µs.
 #define JD_START_PULSE_WAIT_US 8
 #define JD_END_PULSE_WAIT_US   9
-// Time (µs) between the start pulse and the first byte: 40 µs at least in the specification.
-#define JD_PULSE_GAP_US 50
+// Wait (µs) between the start pulse and the transfer. On the line the first byte comes about 21 µs
+// later (the USART opens with an idle frame): measured 71 µs for a wait of 50 on a STeaMi V1c.
+// The specification asks for 40 µs at least, and the KittenBot modules were seen to restart on a
+// silence of 60 µs or more: this wait aims at 51 µs.
+#define JD_PULSE_GAP_US 30
 
 static DMASingleWireSerial* sws;
 static cb_t tim_cb;
