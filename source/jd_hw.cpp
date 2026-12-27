@@ -110,13 +110,11 @@ extern "C" void tim_set_timer(int delta, cb_t cb)
     target_enable_irq();
 }
 
-// The line back to an input that calls line_falling() on an edge.
+// The line back to an input that calls line_falling() on an edge. Unlike the micro:bit, it never
+// drives the line high here: after a reception, another device may already send its start pulse.
 static void setup_exti()
 {
     sws->setMode(SingleWireDisconnected);
-    // force transition to output so that the pin is reconfigured.
-    // also drive the bus high for a little bit.
-    sws->p.setDigitalValue(1);
     sws->p.getDigitalValue(PullMode::Up);
     sws->p.eventOn(DEVICE_PIN_INTERRUPT_ON_EDGE);
 }
@@ -168,6 +166,7 @@ static void sws_done(uint16_t errCode)
                 sws->p.setDigitalValue(0);
                 target_wait_us(JD_END_PULSE_WAIT_US);
                 sws->p.setDigitalValue(1);
+                sws->p.getDigitalValue(PullMode::Up);  // released at once: the line is shared
                 target_enable_irq();
                 jd_get_diagnostics()->packets_sent++;
                 jd_tx_completed(0);
