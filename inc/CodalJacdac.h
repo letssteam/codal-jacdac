@@ -1,153 +1,163 @@
+// Jacdac for CODAL: the physical layer of the micro:bit (pxt-jacdac) and a small client on top.
 #pragma once
 
-#include <queue>
-
 #include "CodalComponent.h"
+#include "DMASingleWireSerial.h"
 #include "Event.h"
-#include "SingleWireSerial.h"
-#include "jd_protocol.h"
+#include "jdlow.h"
 
-#ifndef JD_RECEIVE_FIFO_SIZE
-#define JD_RECEIVE_FIFO_SIZE 16
+// Events of DEVICE_ID_JACDAC.
+#define JACDAC_EVT_DATA_READY     1    // a frame waits in the receive queue
+#define JACDAC_EVT_QUEUE_ANNOUNCE 100  // every 500 ms: time to announce
+#define JACDAC_EVT_TX_EMPTY       101  // the send queue is empty
+
+#ifndef JACDAC_MAX_DEVICES
+#define JACDAC_MAX_DEVICES 16
 #endif
 
-#ifndef JD_SEND_FIFO_SIZE
-#define JD_SEND_FIFO_SIZE 16
+#ifndef JACDAC_MAX_SERVICES
+#define JACDAC_MAX_SERVICES 8
 #endif
 
-#ifndef JD_EVENT_LIST_SIZE
-#define JD_EVENT_LIST_SIZE 16
+// Frames kept in each queue; one more is dropped.
+#ifndef JACDAC_QUEUE_LENGTH
+#define JACDAC_QUEUE_LENGTH 10
 #endif
+
+// A device that stays silent that long (ms) left the bus.
+#define JACDAC_DEVICE_GONE_MS 2000
+
+// Flags of the announce of the board (second byte): it is a client, it sends acks, it hears
+// broadcasts and it understands frames of several packets.
+#define JACDAC_ANNOUNCE_CLIENT_FLAGS 0x0F
+// "This packet is a command", in the high bits of a service command.
+#define JACDAC_CMD_EVENT_MASK 0x8000
 
 namespace codal {
 
-enum JacdacState { IDLE, RECEIVING, SENDING };
+/**
+ * Gives the serial port to the physical layer. Called by Jacdac::start().
+ */
+void jd_hw_set_serial(DMASingleWireSerial* serial);
 
-class CodalJacdac : public CodalComponent {
+/**
+ * A device seen in the announces of the bus.
+ */
+struct JacdacDevice {
+    uint64_t id;
+    uint32_t services[JACDAC_MAX_SERVICES];  // services[0] is the control service (class 0)
+    uint8_t serviceCount;
+    uint16_t flags;     // first word of its announce: restart counter and flags
+    uint32_t lastSeen;  // system time (ms) of its last announce
+
+    /** @return the index of the first service of that class, or -1. */
+    int indexOf(uint32_t serviceClass) const;
+};
+
+/** Called for every packet received, from a fiber. */
+typedef void (*JacdacPacketHandler)(jd_packet_t* packet, void* context);
+
+/**
+ * The Jacdac bus of the board, seen as a client (a "brain"): it announces itself, keeps the
+ * list of the devices, and sends and receives packets.
+ *
+ * The physical layer is the one of the micro:bit: jdlow.c of pxt-jacdac. Frames arrive and
+ * leave in interrupts; packets are handled in a fiber, when the program sleeps or waits.
+ */
+class Jacdac : public CodalComponent {
   public:
-    static CodalJacdac* getInstance(codal::SingleWireSerial* serial = nullptr, uint16_t id = DEVICE_ID_JACDAC);
+    /**
+     * @param serial the single wire serial port of the Jacdac connector
+     * @param deviceId the 64 bit identifier of the board on the bus
+     * @param id the id of the component
+     */
+    Jacdac(DMASingleWireSerial& serial, uint64_t deviceId, uint16_t id = DEVICE_ID_JACDAC);
+
+    /** Starts the bus: the board announces itself every 500 ms from now on. */
+    void start();
+
+    bool isRunning();
+
+    uint64_t deviceId() const { return selfId; }
 
     /**
-     * @brief Add the frame to the receive queue
+     * Queues one packet.
      *
-     * @param frame the frame received
-     * @return int 1 if the oldest frame has been dropped, 0 otherwise
+     * @param device the identifier in the frame: the target of a command, or the board itself
+     * @param flags JD_FRAME_FLAG_COMMAND, JD_FRAME_FLAG_ACK_REQUESTED...
+     * @return DEVICE_OK, DEVICE_INVALID_PARAMETER (payload too long) or DEVICE_NO_RESOURCES
+     *         (queue full)
      */
-    int addReceivedFrame(jd_frame_t* frame);
+    int sendPacket(uint64_t device, uint8_t flags, uint8_t serviceIndex, uint16_t command, const void* payload = NULL,
+                   uint8_t size = 0);
+
+    /** Queues a command for a service of a device. */
+    int sendCommand(const JacdacDevice& device, uint8_t serviceIndex, uint16_t command, const void* payload = NULL,
+                    uint8_t size = 0);
+
+    /** Asks for a register; the answer comes as a packet with the command JD_CMD_GET_REG | reg. */
+    int requestRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg);
+
+    /** Writes a register. */
+    int setRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg, const void* payload, uint8_t size);
 
     /**
-     * @brief Get the oldest frame received
+     * Reads a register and waits for the answer (in a fiber only).
      *
-     * @return the oldest frame or NULL if there is no frame in the queue
+     * @param out receives the value
+     * @param capacity size of `out`
+     * @param timeoutMs time given to each of the three tries
+     * @return the number of bytes copied, or DEVICE_NO_DATA without an answer
      */
-    jd_frame_t* nextReceivedFrame();
+    int readRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg, void* out, uint8_t capacity,
+                     uint32_t timeoutMs = 50);
+
+    /** The function called for every packet received. */
+    void onPacket(JacdacPacketHandler handler, void* context = NULL);
 
     /**
-     * @brief Add the frame to sending queue
-     *
-     * @param frame the frame to queue
-     * @return int 1 if the oldest frame has been dropped, 0 otherwise
+     * Handles the frames received since the last call. Runs by itself when the program sleeps;
+     * a loop that never sleeps calls it.
      */
-    int addSendFrame(jd_frame_t* frame);
+    void process();
 
-    /**
-     * @brief Get the oldest frame to send
-     *
-     * @return the oldest frame or NULL if there is no frame in the queue
-     */
-    jd_frame_t* nextSendFrame();
+    /** The devices on the bus, the board excepted. */
+    int deviceCount() const { return count; }
+    const JacdacDevice* device(int i) const;
+    const JacdacDevice* find(uint64_t id) const;
+    /** @return the nth device (from 0) that has a service of that class, or NULL. */
+    const JacdacDevice* findService(uint32_t serviceClass, int nth = 0) const;
 
-    /**
-     * @brief Get if there is frame to send
-     *
-     * @return true if there are pending frame false otherwise
-     */
-    bool isSendPending() { return sendQueue.size() > 0; }
-
-    /**
-     * @brief Get if the system is on idle state
-     *
-     * @return true The system is idle false otherwise
-     */
-    bool isIdle() { return state == JacdacState::IDLE; }
-
-    /**
-     * @brief Execute a callback after a defined amount of time
-     *
-     * @param us The time to wait (in µs) before executing the calback
-     * @param cb The callback to execute (should be greter than 0)
-     */
-    void executeAfterMicros(int us, cb_t cb);
-
-    /**
-     * @brief Send data over the Serial
-     *
-     * @param data data to send
-     * @param numbytes number of bytes to send
-     * @return int 0 if success, -1 otherwise
-     */
-    int sendData(const void* data, uint32_t numbytes);
-
-    /**
-     * @brief Receive data over the Serial
-     *
-     * @param data pointer to store data
-     * @param maxbytes maximum amount of bytes to receive
-     * @return int
-     */
-    int receiveData(void* data, uint32_t maxbytes);
-
-    /**
-     * @brief Disable the serail, and go back to IDLE
-     *
-     */
-    void disableSerial();
-
-    /**
-     * @brief Retrieve if the pin digitalValue is HIGH
-     *
-     * @return true if the digitalValue is HIGH, false otherwise
-     */
-    bool isPinHigh();
-
-    /**
-     * Implement this function to receive a function call after the devices'
-     * device model has been instantiated.
-     */
-    virtual int init() final override;
-
-    /**
-     * Implement this function to receive a callback every SCHEDULER_TICK_PERIOD_MS.
-     */
-    virtual void periodicCallback() final override;
-
-    /**
-     * Implement this function to receive a callback when the device is idling.
-     */
-    virtual void idleCallback() final override;
+    /** Counters of the physical layer: errors, packets received and dropped. */
+    const jd_diagnostics_t& diagnostics();
 
   private:
-    static CodalJacdac* instance;
-    codal::SingleWireSerial* serial;
-    JacdacState state;
-    std::queue<jd_frame_t*> receiveQueue;
-    std::queue<jd_frame_t*> sendQueue;
-    cb_t eventList[JD_EVENT_LIST_SIZE];
+    void onDataReady(Event);
+    void onAnnounce(Event);
+    void handlePacket(jd_packet_t* packet);
+    void handleAnnounce(jd_packet_t* packet);
+    void forgetSilent();
 
-    CodalJacdac(codal::SingleWireSerial* serial, uint16_t id = DEVICE_ID_JACDAC);
-    ~CodalJacdac();
+    DMASingleWireSerial& serial;
+    uint64_t selfId;
+    uint8_t restarts;
+    bool started;
+    bool processing;
 
-    void idleState();
-    void receivingState();
-    void sendingState();
+    JacdacDevice devices[JACDAC_MAX_DEVICES];
+    int count;
 
-    /**
-     * Event handler, called when a requested time has elapsed (used for brightness control).
-     */
-    void onTimeoutEvent(Event evt);
+    JacdacPacketHandler handler;
+    void* handlerContext;
 
-    static void pinIRQHandler(int event);
-    static void serialIRQHandler(uint16_t errCode);
+    // the answer readRegister() waits for
+    volatile bool wanted;
+    volatile bool answered;
+    uint64_t wantedDevice;
+    uint8_t wantedIndex;
+    uint16_t wantedCommand;
+    uint8_t answer[JD_SERIAL_PAYLOAD_SIZE];
+    uint8_t answerSize;
 };
 
 }  // namespace codal

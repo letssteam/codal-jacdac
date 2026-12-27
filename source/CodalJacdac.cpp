@@ -1,218 +1,376 @@
+// The frame queues come from app.cpp of pxt-jacdac (MIT, Copyright (c) Microsoft Corporation).
+
 #include "CodalJacdac.h"
 
+#include <cstdlib>
+#include <cstring>
+
+#include "CodalFiber.h"
+#include "ErrorNo.h"
 #include "EventModel.h"
 #include "Timer.h"
-#include "jd_protocol.h"
+#include "codal_target_hal.h"
 
 using namespace codal;
 
-CodalJacdac* CodalJacdac::instance = nullptr;
+namespace {
 
-CodalJacdac* CodalJacdac::getInstance(SingleWireSerial* serial, uint16_t id)
+struct LinkedFrame {
+    LinkedFrame* next;
+    uint32_t timestamp_ms;
+    jd_frame_t frame;
+};
+
+constexpr size_t LINKED_FRAME_HEADER_SIZE = sizeof(uint32_t) + sizeof(void*);
+
+LinkedFrame* volatile rxQ;
+LinkedFrame* volatile txQ;
+LinkedFrame* superFrameRX;
+volatile bool dataReadyRaised;
+
+// Appends a copy of the frame to a queue, unless it is full.
+int copyAndAppend(LinkedFrame* volatile* q, jd_frame_t* frame, int max)
 {
-    if (instance == nullptr && serial != nullptr) {
-        instance = new CodalJacdac(serial, id);
+    auto buf = (LinkedFrame*)malloc(JD_FRAME_SIZE(frame) + LINKED_FRAME_HEADER_SIZE);
+    if (buf == NULL) return -1;
+
+    buf->timestamp_ms = (uint32_t)system_timer_current_time();
+    memcpy(&buf->frame, frame, JD_FRAME_SIZE(frame));
+
+    target_disable_irq();
+    auto last = *q;
+    int num   = 0;
+    buf->next = NULL;
+    while (last && last->next) {
+        last = last->next;
+        num++;
+    }
+    if (num < max) {
+        if (last)
+            last->next = buf;
+        else
+            *q = buf;
+        buf = NULL;
+    }
+    target_enable_irq();
+
+    if (buf == NULL) return 0;
+
+    free(buf);
+    return -1;
+}
+
+void queueCount()
+{
+    if (txQ == NULL) Event(DEVICE_ID_JACDAC, JACDAC_EVT_TX_EMPTY);
+}
+
+// The next packet received, or NULL. It stays valid until the next call.
+jd_packet_t* nextPacket()
+{
+    if (superFrameRX && jd_shift_frame(&superFrameRX->frame) == 0) {
+        free(superFrameRX);
+        superFrameRX = NULL;
     }
 
-    return instance;
-}
+    if (!superFrameRX) {
+        target_disable_irq();
+        if ((superFrameRX = rxQ) != NULL) rxQ = rxQ->next;
+        if (!superFrameRX) dataReadyRaised = false;
+        target_enable_irq();
 
-int CodalJacdac::addReceivedFrame(jd_frame_t* frame)
-{
-    int ret = 0;
-    if (receiveQueue.size() >= JD_RECEIVE_FIFO_SIZE) {
-        receiveQueue.pop();
-        ret = 1;
+        if (!superFrameRX) return NULL;
     }
 
-    receiveQueue.push(frame);
-    return ret;
+    return (jd_packet_t*)&superFrameRX->frame;
 }
 
-jd_frame_t* CodalJacdac::nextReceivedFrame()
-{
-    jd_frame_t* ret = NULL;
+}  // namespace
 
-    if (!receiveQueue.empty()) {
-        ret = receiveQueue.front();
-        receiveQueue.pop();
+// Called by jdlow.c, in interrupts.
+extern "C" {
+
+jd_frame_t* app_pull_frame()
+{
+    target_disable_irq();
+    jd_frame_t* res = NULL;
+    if (txQ) {
+        res = &txQ->frame;
+        txQ = txQ->next;
+    }
+    target_enable_irq();
+    return res;
+}
+
+void app_queue_annouce()
+{
+    queueCount();
+    Event(DEVICE_ID_JACDAC, JACDAC_EVT_QUEUE_ANNOUNCE);
+}
+
+int app_handle_frame(jd_frame_t* frame)
+{
+    if (copyAndAppend(&rxQ, frame, JACDAC_QUEUE_LENGTH) < 0) return -1;
+
+    if (!dataReadyRaised) {
+        dataReadyRaised = true;
+        Event(DEVICE_ID_JACDAC, JACDAC_EVT_DATA_READY);
+    }
+    return 0;
+}
+
+void app_frame_sent(jd_frame_t* frame)
+{
+    free((uint8_t*)frame - LINKED_FRAME_HEADER_SIZE);
+    if (txQ) jd_packet_ready();
+    queueCount();
+}
+
+}  // extern "C"
+
+int JacdacDevice::indexOf(uint32_t serviceClass) const
+{
+    for (int i = 1; i < serviceCount; i++) {
+        if (services[i] == serviceClass) return i;
+    }
+    return -1;
+}
+
+Jacdac::Jacdac(DMASingleWireSerial& serial, uint64_t deviceId, uint16_t id)
+    : serial(serial),
+      selfId(deviceId),
+      restarts(0),
+      started(false),
+      processing(false),
+      count(0),
+      handler(NULL),
+      handlerContext(NULL),
+      wanted(false),
+      answered(false),
+      wantedDevice(0),
+      wantedIndex(0),
+      wantedCommand(0),
+      answerSize(0)
+{
+    this->id = id;
+    memset(devices, 0, sizeof(devices));
+}
+
+void Jacdac::start()
+{
+    if (started) return;
+    started = true;
+
+    jd_seed_random((uint32_t)selfId ^ (uint32_t)(selfId >> 32));
+
+    if (EventModel::defaultEventBus) {
+        EventModel::defaultEventBus->listen(id, JACDAC_EVT_DATA_READY, this, &Jacdac::onDataReady);
+        EventModel::defaultEventBus->listen(id, JACDAC_EVT_QUEUE_ANNOUNCE, this, &Jacdac::onAnnounce);
     }
 
-    return ret;
+    jd_hw_set_serial(&serial);
+    jd_init();
 }
 
-int CodalJacdac::addSendFrame(jd_frame_t* frame)
+bool Jacdac::isRunning()
 {
-    int ret = 0;
-    if (sendQueue.size() >= JD_SEND_FIFO_SIZE) {
-        sendQueue.pop();
-        ret = 1;
-    }
-
-    sendQueue.push(frame);
-    return ret;
+    return started && jd_is_running() != 0;
 }
 
-jd_frame_t* CodalJacdac::nextSendFrame()
+int Jacdac::sendPacket(uint64_t device, uint8_t flags, uint8_t serviceIndex, uint16_t command, const void* payload,
+                       uint8_t size)
 {
-    jd_frame_t* ret = NULL;
+    if (!started) return DEVICE_NOT_SUPPORTED;
+    if (size > JD_SERIAL_PAYLOAD_SIZE || (size > 0 && payload == NULL)) return DEVICE_INVALID_PARAMETER;
 
-    if (!sendQueue.empty()) {
-        ret = sendQueue.front();
-        sendQueue.pop();
-    }
+    jd_frame_t frame;
+    memset(&frame, 0, JD_SERIAL_FULL_HEADER_SIZE);
+    frame.flags             = flags;
+    frame.device_identifier = device;
+    jd_reset_frame(&frame);
+    void* data = jd_push_in_frame(&frame, serviceIndex, command, size);
+    if (data == NULL) return DEVICE_INVALID_PARAMETER;
+    if (size > 0) memcpy(data, payload, size);
+    // the padding of the payload is sent: keep it clean
+    for (unsigned i = size + 4; i < frame.size; i++) frame.data[i] = 0;
+    jd_compute_crc(&frame);
 
-    return ret;
-}
+    if (copyAndAppend(&txQ, &frame, JACDAC_QUEUE_LENGTH) < 0) return DEVICE_NO_RESOURCES;
 
-void CodalJacdac::executeAfterMicros(int us, cb_t cb)
-{
-    for (unsigned i = 0; i < JD_EVENT_LIST_SIZE; ++i) {
-        if (eventList[i] == NULL) {
-            eventList[i] = cb;
-            system_timer_event_after_us((uint32_t)us, DEVICE_ID_JACDAC, i);
-            return;
-        }
-    }
-}
-
-int CodalJacdac::sendData(const void* data, uint32_t numbytes)
-{
-    instance->sendingState();
-    return instance->serial->send((uint8_t*)data, numbytes);
-}
-
-int CodalJacdac::receiveData(void* data, uint32_t maxbytes)
-{
-    instance->receivingState();
-    return instance->serial->receive((uint8_t*)data, maxbytes);
-}
-
-void CodalJacdac::disableSerial()
-{
-    instance->idleState();
-}
-
-bool CodalJacdac::isPinHigh()
-{
-    return instance->serial->p.getDigitalValue() == 1;
-}
-
-int CodalJacdac::init()
-{
-    // Nothing to do
+    jd_packet_ready();
     return DEVICE_OK;
 }
 
-void CodalJacdac::periodicCallback()
+int Jacdac::sendCommand(const JacdacDevice& device, uint8_t serviceIndex, uint16_t command, const void* payload,
+                        uint8_t size)
 {
-    jd_process_everything();
+    return sendPacket(device.id, JD_FRAME_FLAG_COMMAND, serviceIndex, command, payload, size);
 }
 
-void CodalJacdac::idleCallback() {}
-
-CodalJacdac::CodalJacdac(SingleWireSerial* serial, uint16_t id)
-    : CodalComponent(id, 0), serial(serial), state(JacdacState::IDLE)
+int Jacdac::requestRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg)
 {
-    tim_init();
-    uart_init();
-    jd_init();
-
-    serial->setMode(SingleWireMode::SingleWireDisconnected);
-    serial->setBaud(1000000);
-
-    serial->p.setIRQ(pinIRQHandler);
-    idleState();
-
-    for (unsigned i = 0; i < JD_EVENT_LIST_SIZE; ++i) {
-        eventList[i] = NULL;
-    }
-
-    if (EventModel::defaultEventBus)
-        EventModel::defaultEventBus->listen(id, DEVICE_ID_JACDAC, this, &CodalJacdac::onTimeoutEvent,
-                                            MESSAGE_BUS_LISTENER_IMMEDIATE);
+    return sendCommand(device, serviceIndex, JD_CMD_GET_REG | reg);
 }
 
-CodalJacdac::~CodalJacdac() {}
-
-void CodalJacdac::idleState()
+int Jacdac::setRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg, const void* payload,
+                        uint8_t size)
 {
-    instance->serial->setMode(SingleWireMode::SingleWireDisconnected);
-    instance->serial->p.eventOn(DEVICE_PIN_EVENT_ON_EDGE);
-    instance->serial->setIRQ(NULL);
-    instance->state = JacdacState::IDLE;
+    return sendCommand(device, serviceIndex, JD_CMD_SET_REG | reg, payload, size);
 }
 
-void CodalJacdac::receivingState()
+int Jacdac::readRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg, void* out, uint8_t capacity,
+                         uint32_t timeoutMs)
 {
-    instance->serial->setMode(SingleWireMode::SingleWireRx);
-    instance->serial->p.eventOn(DEVICE_PIN_EVENT_NONE);
-    instance->serial->setIRQ(serialIRQHandler);
-    instance->state = JacdacState::RECEIVING;
-}
+    if (out == NULL) return DEVICE_INVALID_PARAMETER;
 
-void CodalJacdac::sendingState()
-{
-    instance->serial->setMode(SingleWireMode::SingleWireTx);
-    instance->serial->p.eventOn(DEVICE_PIN_EVENT_NONE);
-    instance->serial->setIRQ(serialIRQHandler);
-    instance->state = JacdacState::SENDING;
-}
+    // copies: the device may leave the table while we wait
+    const uint64_t target = device.id;
 
-void CodalJacdac::onTimeoutEvent(Event evt)
-{
-    if (evt.value < JD_EVENT_LIST_SIZE && eventList[evt.value] != NULL) {
-        eventList[evt.value]();
-        eventList[evt.value] = NULL;
-    }
-}
+    for (int attempt = 0; attempt < 3; attempt++) {
+        wantedDevice  = target;
+        wantedIndex   = serviceIndex;
+        wantedCommand = JD_CMD_GET_REG | reg;
+        answered      = false;
+        wanted        = true;
 
-void CodalJacdac::pinIRQHandler(int event)
-{
-    if (instance == nullptr) return;
-
-    switch (event) {
-        case DEVICE_PIN_EVT_FALL:
-            if (instance->state == IDLE) {
-                instance->receivingState();
+        if (sendPacket(target, JD_FRAME_FLAG_COMMAND, serviceIndex, wantedCommand) == DEVICE_OK) {
+            const CODAL_TIMESTAMP limit = system_timer_current_time() + timeoutMs;
+            while (!answered && system_timer_current_time() < limit) {
+                process();
+                if (!answered) fiber_sleep(1);
             }
-            break;
+        }
+        wanted = false;
 
-        case DEVICE_PIN_EVT_RISE:
-            break;
-
-        default:
-            break;
+        if (answered) {
+            const uint8_t n = answerSize < capacity ? answerSize : capacity;
+            memcpy(out, answer, n);
+            return n;
+        }
     }
+
+    return DEVICE_NO_DATA;
 }
 
-void CodalJacdac::serialIRQHandler(uint16_t errCode)
+void Jacdac::onPacket(JacdacPacketHandler handler, void* context)
 {
-    if (instance == nullptr) return;
+    this->handler        = handler;
+    this->handlerContext = context;
+}
 
-    switch (errCode) {
-        case SWS_EVT_DATA_RECEIVED:
-            instance->idleState();
-            // Read data
-            break;
+void Jacdac::process()
+{
+    // readRegister() calls it from a packet handler's fiber too
+    if (processing) return;
+    processing = true;
 
-        case SWS_EVT_DATA_SENT:
-            instance->idleState();
-            break;
+    jd_packet_t* packet;
+    while ((packet = nextPacket()) != NULL) handlePacket(packet);
 
-        case SWS_EVT_ERROR:
-        case SWS_EVT_DATA_DROPPED:
-            if (instance->state == JacdacState::RECEIVING) {
-                // Flush the receive buffer ?
-            }
-            else if (instance->state == JacdacState::SENDING) {
-                // Flush the sending buffer ?
-            }
+    processing = false;
+}
 
-            instance->idleState();
-            break;
+void Jacdac::handlePacket(jd_packet_t* packet)
+{
+    const bool isCommand = (packet->flags & JD_FRAME_FLAG_COMMAND) != 0;
 
-        default:
-            break;
+    if (!isCommand && packet->device_identifier != selfId) {
+        if (packet->service_number == JD_SERVICE_NUMBER_CTRL && packet->service_command == JD_CMD_ADVERTISEMENT_DATA) {
+            handleAnnounce(packet);
+        }
+
+        if (wanted && !answered && packet->device_identifier == wantedDevice &&
+            packet->service_number == wantedIndex && packet->service_command == wantedCommand) {
+            answerSize = packet->service_size;
+            memcpy(answer, packet->data, answerSize);
+            answered = true;
+        }
     }
+
+    if (handler != NULL) handler(packet, handlerContext);
+}
+
+void Jacdac::handleAnnounce(jd_packet_t* packet)
+{
+    if (packet->service_size < 4) return;
+
+    JacdacDevice* d = NULL;
+    for (int i = 0; i < count; i++) {
+        if (devices[i].id == packet->device_identifier) {
+            d = &devices[i];
+            break;
+        }
+    }
+    if (d == NULL) {
+        if (count >= JACDAC_MAX_DEVICES) return;
+        d     = &devices[count++];
+        d->id = packet->device_identifier;
+    }
+
+    uint32_t words[JACDAC_MAX_SERVICES];
+    int n = packet->service_size / 4;
+    if (n > JACDAC_MAX_SERVICES) n = JACDAC_MAX_SERVICES;
+    memcpy(words, packet->data, n * 4);
+
+    d->flags       = (uint16_t)words[0];
+    d->services[0] = JD_SERVICE_CLASS_CTRL;
+    for (int i = 1; i < n; i++) d->services[i] = words[i];
+    d->serviceCount = (uint8_t)n;
+    d->lastSeen     = (uint32_t)system_timer_current_time();
+}
+
+void Jacdac::forgetSilent()
+{
+    const uint32_t now = (uint32_t)system_timer_current_time();
+    int kept           = 0;
+    for (int i = 0; i < count; i++) {
+        if (now - devices[i].lastSeen < JACDAC_DEVICE_GONE_MS) {
+            if (kept != i) devices[kept] = devices[i];
+            kept++;
+        }
+    }
+    count = kept;
+}
+
+const JacdacDevice* Jacdac::device(int i) const
+{
+    return (i >= 0 && i < count) ? &devices[i] : NULL;
+}
+
+const JacdacDevice* Jacdac::find(uint64_t id) const
+{
+    for (int i = 0; i < count; i++) {
+        if (devices[i].id == id) return &devices[i];
+    }
+    return NULL;
+}
+
+const JacdacDevice* Jacdac::findService(uint32_t serviceClass, int nth) const
+{
+    for (int i = 0; i < count; i++) {
+        if (devices[i].indexOf(serviceClass) > 0 && nth-- == 0) return &devices[i];
+    }
+    return NULL;
+}
+
+const jd_diagnostics_t& Jacdac::diagnostics()
+{
+    return *jd_get_diagnostics();
+}
+
+void Jacdac::onDataReady(Event)
+{
+    process();
+}
+
+// Every 500 ms: the announce of the board, as a client. Modules that hear none for 2 s act as
+// if no brain were connected.
+void Jacdac::onAnnounce(Event)
+{
+    if (restarts < 0x0F) restarts++;
+    const uint8_t payload[] = {restarts, JACDAC_ANNOUNCE_CLIENT_FLAGS, 1, 0};  // 1: packets sent
+    sendPacket(selfId, 0, JD_SERVICE_NUMBER_CTRL, JD_CMD_ADVERTISEMENT_DATA, payload, sizeof(payload));
+
+    process();
+    forgetSilent();
 }
