@@ -29,7 +29,7 @@
 
 // Flags of the announce of the board (second byte): it is a client, it sends acks, it hears
 // broadcasts and it understands frames of several packets.
-#define JACDAC_ANNOUNCE_CLIENT_FLAGS 0x0F
+#define JACDAC_ANNOUNCE_CLIENT_FLAGS 0x0E
 // "This packet is a command", in the high bits of a service command.
 #define JACDAC_CMD_EVENT_MASK 0x8000
 
@@ -112,7 +112,10 @@ class Jacdac : public CodalComponent {
     int readRegister(const JacdacDevice& device, uint8_t serviceIndex, uint16_t reg, void* out, uint8_t capacity,
                      uint32_t timeoutMs = 50);
 
-    /** The function called for every packet received. */
+    /**
+     * The function called for every packet received. It must not wait for an answer
+     * (readRegister(), setRegister() with a check): the packets are handled one at a time.
+     */
     void onPacket(JacdacPacketHandler handler, void* context = NULL);
 
     /**

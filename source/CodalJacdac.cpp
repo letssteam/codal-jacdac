@@ -260,7 +260,7 @@ void Jacdac::onPacket(JacdacPacketHandler handler, void* context)
 
 void Jacdac::process()
 {
-    // readRegister() calls it from a packet handler's fiber too
+    // A packet handler that calls back here (readRegister() does) gets nothing: see onPacket().
     if (processing) return;
     processing = true;
 
@@ -272,6 +272,9 @@ void Jacdac::process()
 
 void Jacdac::handlePacket(jd_packet_t* packet)
 {
+    // The first packet of a frame is not checked against the size of its frame before here.
+    if (packet->service_size + 4 > packet->_size) return;
+
     const bool isCommand = (packet->flags & JD_FRAME_FLAG_COMMAND) != 0;
 
     if (!isCommand && packet->device_identifier != selfId) {
@@ -281,7 +284,7 @@ void Jacdac::handlePacket(jd_packet_t* packet)
 
         if (wanted && !answered && packet->device_identifier == wantedDevice &&
             packet->service_number == wantedIndex && packet->service_command == wantedCommand) {
-            answerSize = packet->service_size;
+            answerSize = packet->service_size > sizeof(answer) ? sizeof(answer) : packet->service_size;
             memcpy(answer, packet->data, answerSize);
             answered = true;
         }

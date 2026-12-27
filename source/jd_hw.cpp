@@ -28,6 +28,17 @@ static cb_t tim_cb;
 static volatile uint8_t status;
 static uint16_t currEvent;
 static uint16_t rxSize;
+// The line stayed low after an error (a module without power, a short): edges are ignored
+// until it is high again. Without it, every attempt would wait 1 ms with interrupts masked.
+static volatile bool lineStuck;
+
+// Timer event that ends a transmission whose end the USART never reported.
+#define TX_WATCHDOG_EVENT 0xFFFF
+// Margin (µs) of the watchdog over the time of the bytes.
+#define TX_WATCHDOG_MARGIN_US 2000
+
+static void setup_exti();
+static void release_line();
 
 void codal::jd_hw_set_serial(DMASingleWireSerial* serial)
 {
@@ -41,8 +52,26 @@ extern "C" void jd_panic(void)
     target_panic(DEVICE_JACDAC_ERROR);
 }
 
+static void tx_watchdog()
+{
+    target_disable_irq();
+    if (status & STATUS_IN_TX) {
+        LOG("tx lost");
+        status &= ~STATUS_IN_TX;
+        sws->abortDMA();
+        jd_tx_completed(-1);
+        release_line();
+    }
+    target_enable_irq();
+}
+
 static void tim_callback(Event e)
 {
+    if (e.value == TX_WATCHDOG_EVENT) {
+        tx_watchdog();
+        return;
+    }
+
     cb_t f = tim_cb;
     if (f && e.value == currEvent) {
         tim_cb = NULL;
@@ -68,7 +97,7 @@ extern "C" void tim_set_timer(int delta, cb_t cb)
     target_disable_irq();
     uint16_t prev = currEvent;
     currEvent++;
-    if (currEvent == 0) currEvent = 1;
+    if (currEvent == 0 || currEvent == TX_WATCHDOG_EVENT) currEvent = 1;
     tim_cb = cb;
     system_timer_event_after_us(delta, DEVICE_ID, currEvent);
     system_timer_cancel_event(DEVICE_ID, prev);  // make sure we don't get the same slot
@@ -86,9 +115,21 @@ static void setup_exti()
     sws->p.eventOn(DEVICE_PIN_INTERRUPT_ON_EDGE);
 }
 
+// The same after an error, without driving the line: something may hold it low.
+static void release_line()
+{
+    sws->setMode(SingleWireDisconnected);
+    if (sws->p.getDigitalValue(PullMode::Up) == 0) lineStuck = true;
+    sws->p.eventOn(DEVICE_PIN_INTERRUPT_ON_EDGE);
+}
+
 static void line_falling(int lineV)
 {
-    if (lineV) return;  // rising
+    if (lineV) {  // rising
+        lineStuck = false;
+        return;
+    }
+    if (lineStuck) return;
 
     if (sws->p.isOutput()) return;  // our own pulse
 
@@ -112,10 +153,13 @@ static void sws_done(uint16_t errCode)
                 sws->setMode(SingleWireDisconnected);
                 // force reconfigure
                 sws->p.getDigitalValue();
-                // send break signal
+                system_timer_cancel_event(DEVICE_ID, TX_WATCHDOG_EVENT);
+                // send break signal; no other interrupt may stretch it
+                target_disable_irq();
                 sws->p.setDigitalValue(0);
                 target_wait_us(JD_PULSE_US);
                 sws->p.setDigitalValue(1);
+                target_enable_irq();
                 jd_tx_completed(0);
             }
             break;
@@ -173,6 +217,13 @@ extern "C" int uart_start_tx(const void* data, uint32_t numbytes)
         target_enable_irq();
         return -1;
     }
+    if (lineStuck) {
+        if (sws->p.getDigitalValue() == 0) {
+            target_enable_irq();
+            return -1;
+        }
+        lineStuck = false;
+    }
     sws->p.eventOn(DEVICE_PIN_EVENT_NONE);
     int val = sws->p.getDigitalValue();
     // try to pull the line low, provided it currently reads as high
@@ -192,6 +243,8 @@ extern "C" int uart_start_tx(const void* data, uint32_t numbytes)
     target_wait_us(JD_PULSE_GAP_US);
 
     sws->sendDMA((uint8_t*)data, numbytes);
+    // 10 µs a byte at 1 Mbaud
+    system_timer_event_after_us(numbytes * 10 + TX_WATCHDOG_MARGIN_US, DEVICE_ID, TX_WATCHDOG_EVENT);
     target_enable_irq();
 
     return 0;
@@ -214,7 +267,8 @@ extern "C" void uart_disable()
 {
     sws->abortDMA();
     status = 0;
-    setup_exti();
+    system_timer_cancel_event(DEVICE_ID, TX_WATCHDOG_EVENT);
+    release_line();
 }
 
 extern "C" int uart_wait_high()
