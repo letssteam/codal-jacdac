@@ -18,8 +18,11 @@ using namespace codal;
 #define STATUS_IN_RX 0x01
 #define STATUS_IN_TX 0x02
 
-// Length (µs) of the low pulses around a frame: 11 to 15 µs in the specification.
-#define JD_PULSE_US 11
+// Waits (µs) that make the low pulses around a frame: 11 to 15 µs in the specification. Switching
+// the pin adds to them: measured on a STeaMi V1c, a wait of 11 µs gave a start pulse of 15.25 µs
+// and an end pulse of 14.5 to 14.75 µs. These waits aim at 12.5 µs.
+#define JD_START_PULSE_WAIT_US 8
+#define JD_END_PULSE_WAIT_US   9
 // Time (µs) between the start pulse and the first byte: 40 µs at least in the specification.
 #define JD_PULSE_GAP_US 50
 
@@ -160,9 +163,10 @@ static void sws_done(uint16_t errCode)
                 // send break signal; no other interrupt may stretch it
                 target_disable_irq();
                 sws->p.setDigitalValue(0);
-                target_wait_us(JD_PULSE_US);
+                target_wait_us(JD_END_PULSE_WAIT_US);
                 sws->p.setDigitalValue(1);
                 target_enable_irq();
+                jd_get_diagnostics()->packets_sent++;
                 jd_tx_completed(0);
             }
             break;
@@ -239,7 +243,7 @@ extern "C" int uart_start_tx(const void* data, uint32_t numbytes)
         return -1;
     }
 
-    target_wait_us(JD_PULSE_US);
+    target_wait_us(JD_START_PULSE_WAIT_US);
     status |= STATUS_IN_TX;
     sws->p.setDigitalValue(1);
 
