@@ -21,6 +21,7 @@ to their services.
 #include "CodalJacdac.h"
 
 codal::STM32SingleWireSerial line(steami.io.jacdacTx);
+line.setBreakAfterDMA(true);           // the modules want the end pulse right after the last byte
 codal::Jacdac jacdac(line, deviceId);  // deviceId: 64 bits, unique to the board
 
 jacdac.start();  // from now on the board announces itself every 500 ms

@@ -18,11 +18,9 @@ using namespace codal;
 #define STATUS_IN_RX 0x01
 #define STATUS_IN_TX 0x02
 
-// Waits (µs) that make the low pulses around a frame: 11 to 15 µs in the specification. Switching
-// the pin adds to them: measured on a STeaMi V1c, a wait of 11 µs gave a start pulse of 15.25 µs
-// and an end pulse of 14.5 to 14.75 µs. These waits aim at 12.5 µs.
-#define JD_START_PULSE_WAIT_US 8
-#define JD_END_PULSE_WAIT_US   9
+// Wait (µs) that makes the low pulse before a frame: 11 to 15 µs in the specification. Switching the
+// pin adds to it: measured on a STeaMi V1c at 32 MHz, a wait of 8 µs gave a pulse of 12.5 µs.
+#define JD_START_PULSE_WAIT_US 9
 // Wait (µs) between the start pulse and the transfer. On the line the first byte comes about 21 µs
 // later (the USART opens with an idle frame): measured 71 µs for a wait of 50 on a STeaMi V1c.
 // The specification asks for 40 µs at least, and the KittenBot modules were seen to restart on a
@@ -157,17 +155,11 @@ static void sws_done(uint16_t errCode)
         case SWS_EVT_DATA_SENT:
             if (status & STATUS_IN_TX) {
                 status &= ~STATUS_IN_TX;
-                sws->setMode(SingleWireDisconnected);
-                // force reconfigure
-                sws->p.getDigitalValue();
+                // The end pulse, before anything else: modules were seen to restart when it came
+                // 27 µs after the last byte. A serial port that has already sent it, see
+                // STM32SingleWireSerial::setBreakAfterDMA(), does nothing here.
+                sws->sendBreak();
                 system_timer_cancel_event(DEVICE_ID, TX_WATCHDOG_EVENT);
-                // send break signal; no other interrupt may stretch it
-                target_disable_irq();
-                sws->p.setDigitalValue(0);
-                target_wait_us(JD_END_PULSE_WAIT_US);
-                sws->p.setDigitalValue(1);
-                sws->p.getDigitalValue(PullMode::Up);  // released at once: the line is shared
-                target_enable_irq();
                 jd_get_diagnostics()->packets_sent++;
                 jd_tx_completed(0);
             }
