@@ -20,5 +20,9 @@ add_library(codal-jacdac ${SOURCE_FILES})
 
 target_link_libraries(codal-jacdac codal-core)
 
+# JacdacBridge.cpp needs the registers of the STM32WB55: its headers come with codal-stm32, when the
+# target has it.
+target_link_libraries(codal-jacdac $<TARGET_NAME_IF_EXISTS:codal-stm32>)
+
 # expose it to parent cmake.
 target_include_directories(codal-jacdac PUBLIC ${INCLUDE_DIRS})

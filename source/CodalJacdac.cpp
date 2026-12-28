@@ -8,6 +8,7 @@
 #include "CodalFiber.h"
 #include "ErrorNo.h"
 #include "EventModel.h"
+#include "JacdacBridge.h"
 #include "Timer.h"
 #include "codal_target_hal.h"
 
@@ -112,6 +113,7 @@ void app_queue_annouce()
 
 int app_handle_frame(jd_frame_t* frame)
 {
+    jacdacBridgeLog(frame);
     if (copyAndAppend(&rxQ, frame, JACDAC_QUEUE_LENGTH) < 0) return -1;
 
     if (!dataReadyRaised) {
@@ -123,6 +125,7 @@ int app_handle_frame(jd_frame_t* frame)
 
 void app_frame_sent(jd_frame_t* frame)
 {
+    jacdacBridgeLog(frame);
     free((uint8_t*)frame - LINKED_FRAME_HEADER_SIZE);
     if (txQ) jd_packet_ready();
     queueCount();
@@ -173,6 +176,7 @@ void Jacdac::start()
         EventModel::defaultEventBus->listen(id, JACDAC_EVT_QUEUE_ANNOUNCE, this, &Jacdac::onAnnounce);
     }
 
+    jacdacBridgeStart();
     jd_hw_set_serial(&serial);
     jd_init();
 }
