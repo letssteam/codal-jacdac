@@ -14,6 +14,7 @@ to their services.
   runtime.
 - [`source/CodalJacdac.cpp`](source/CodalJacdac.cpp): the frame queues (from `app.cpp` of
   pxt-jacdac) and the class `codal::Jacdac`.
+- [`source/JacdacBridge.cpp`](source/JacdacBridge.cpp): the frames shown to a web page.
 
 ## Use
 
@@ -43,6 +44,18 @@ while (true) {
 
 A complete program: `samples/Jacdac/JacdacDevices` in
 [codal-steami-samples](https://github.com/steamicc/codal-steami-samples).
+
+## Frames shown to a web page
+
+On the STM32WB55, once `start()` has run, the
+[Jacdac dashboard](https://wiki.steami.cc/docs/software/preparer/tableau-de-bord-jacdac) of the
+STeaMi wiki shows the modules plugged on the board and the values that the program reads or writes.
+Nothing to add to the program. The page reads the frames in the RAM of the board through the debug
+probe, and sends nothing to the modules.
+
+The buffer takes 3 KB of SRAM2A (section `MB_MEM1`, beside the tables of the radio) and none of the
+RAM of the program. The page raises the interrupt of the segment LCD: the library defines
+`LCD_IRQHandler()`. The configuration flag `JACDAC_USB_BRIDGE` set to `0` leaves all this out.
 
 ## Requirements on the target
 
