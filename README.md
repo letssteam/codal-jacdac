@@ -42,7 +42,7 @@ while (true) {
 - `findService(serviceClass)`: the first device with a service of that class.
 - `diagnostics()`: the counters of the physical layer.
 
-A complete program: `samples/Jacdac/JacdacDevices` in
+A complete program: `samples/communication/jacdac-modules` in
 [codal-steami-samples](https://github.com/steamicc/codal-steami-samples).
 
 ## Frames shown to a web page
