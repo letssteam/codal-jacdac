@@ -27,8 +27,8 @@
 // A device that stays silent that long (ms) left the bus.
 #define JACDAC_DEVICE_GONE_MS 2000
 
-// Flags of the announce of the board (second byte): it is a client, it sends acks, it hears
-// broadcasts and it understands frames of several packets.
+// Flags of the announce of the board (second byte): it is a client, it hears broadcasts and it
+// understands frames of several packets. The flag of the acks is not set: the board sends none.
 #define JACDAC_ANNOUNCE_CLIENT_FLAGS 0x0E
 // "This packet is a command", in the high bits of a service command.
 #define JACDAC_CMD_EVENT_MASK 0x8000
